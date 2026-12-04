@@ -53,3 +53,91 @@ def camera_status_text(enabled: bool, hub, local: bool) -> str:
     if statuses[0] == "kamera dzia\u0142a; szukam gracza":
         return "szukam gracza"
     return statuses[0]
+
+
+PHASE_TEXT = {
+    "brak": "BRAK SYLWETKI",
+    "ramie": "POKAŻ BARK, ŁOKIEĆ I NADGARSTEK",
+    "gotowosc": "GOTOWOŚĆ · PRZYGOTUJ RĘKĘ",
+    "zamach": "ZAMACH…",
+}
+STROKE_TEXT = {"forehand": "FOREHAND", "backhand": "BACKHAND", "serwis": "SERWIS"}
+REJECT_TEXT = {
+    "BEZ PRZYGOTOWANIA": "Najpierw przygotuj rękę i przytrzymaj pozycję",
+    "TRZYMAJ DLUZEJ": "Przytrzymaj pozycję chwilę dłużej",
+    "MACHNIECIE TAM I Z POWROTEM": "To było machnięcie · wykonaj jeden zdecydowany zamach",
+    "ZA KROTKI ZAMACH": "Za krótki zamach · przeprowadź rękę przez tułów",
+    "RUSZ CALYM PRZEDRAMIENIEM": "Rusz całym przedramieniem, nie samą dłonią",
+    "ZA WOLNO": "Za wolno · przyspiesz zamach",
+    "NIEPEWNY ODCZYT RAMIENIA": "Kamera słabo widzi ramię · popraw ustawienie",
+}
+
+
+REJECT_SHORT = {
+    "BEZ PRZYGOTOWANIA": "BEZ PRZYGOTOWANIA",
+    "TRZYMAJ DLUZEJ": "PRZYTRZYMAJ DŁUŻEJ",
+    "MACHNIECIE TAM I Z POWROTEM": "MACHNIĘCIE · JEDEN ZAMACH",
+    "ZA KROTKI ZAMACH": "ZA KRÓTKI ZAMACH",
+    "RUSZ CALYM PRZEDRAMIENIEM": "RUSZ CAŁYM PRZEDRAMIENIEM",
+    "ZA WOLNO": "ZA WOLNO · SZYBCIEJ",
+    "NIEPEWNY ODCZYT RAMIENIA": "SŁABO WIDAĆ RAMIĘ",
+}
+
+
+def reject_text(reason: str) -> str:
+    return REJECT_TEXT.get(reason, reason.capitalize())
+
+
+def phase_text(sample, short: bool = False) -> str:
+    """Polski opis stanu zamachu z kamery; ``short`` mieści się pod podglądem w HUD."""
+    if sample is None:
+        return "BRAK SYLWETKI"
+    phase = sample.phase
+    stroke = STROKE_TEXT.get(sample.prepared, "")
+    if phase == "przygotowanie":
+        return f"TRZYMAJ · {stroke} {round(sample.hold_progress * 100)}%"
+    if phase == "uzbrojony":
+        return f"GOTOWY · {stroke} · UDERZ!"
+    if phase == "odbicie":
+        return sample.phase_label + " ROZPOZNANY"
+    if phase == "odrzucony":
+        reason = sample.reject_reason or sample.phase_label
+        if short:
+            return REJECT_SHORT.get(reason, reason)
+        return reject_text(reason).upper()
+    if phase == "ramie" and short:
+        return "POKAŻ CAŁE RAMIĘ"
+    return PHASE_TEXT.get(phase, sample.phase_label)
+
+
+def _point_names(points: list[int]) -> tuple[str, str, str]:
+    a, b = points
+    if a >= 3 and b >= 3:
+        if a == b:
+            return "40", "40", "RÓWNOWAGA"
+        return ("AD", "40", "PRZEWAGA") if a > b else ("40", "AD", "PRZEWAGA")
+    names = ("0", "15", "30", "40")
+    return names[min(a, 3)], names[min(b, 3)], ""
+
+
+def score_lines(match, local: bool) -> tuple[str, str]:
+    """Dwie linie tablicy wyniku: punkty z nazwami oraz sety, gemy i serwis."""
+    if match.mode == "training":
+        quality = match.last_contact_quality
+        detail = f"jakość ostatniego zamachu {round(quality * 100)}%" if quality is not None else "odbijaj piłki podawane przez maszynę"
+        return "TRENING", detail.upper()
+    names = ("GRACZ 1", "GRACZ 2") if local else ("TY", "AI")
+    score = match.score
+    if score.in_tiebreak:
+        p0, p1 = (str(v) for v in score.tiebreak_points)
+        extra = "TIE-BREAK"
+    else:
+        p0, p1, extra = _point_names(score.points)
+    server = score.server_for_point
+    left = ("● " if server == 0 else "") + names[0]
+    right = names[1] + (" ●" if server == 1 else "")
+    court = "PRAWE" if score.service_court == "deuce" else "LEWE"
+    sub = f"SETY {score.sets[0]}:{score.sets[1]}  ·  GEMY {score.games[0]}:{score.games[1]}  ·  SERWUJE {names[server]}, {court} POLE"
+    if extra:
+        sub = extra + "  ·  " + sub
+    return f"{left}    {p0} : {p1}    {right}", sub

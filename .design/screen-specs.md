@@ -19,7 +19,7 @@
 ## Match HUD
 
 - Purpose: keep score, server, hit feedback, and input state legible without covering play.
-- Layout: compact top score plate and right status chip; small feedback card in the lower-left margin; live camera preview in the lower-right corner; one-line control reminder at the lower edge.
+- Layout: floating top elements without a full-width bar (logo chip, two-line score plate with server marker, camera status chip with tracking dot, pause button); feedback card in the lower-left margin; 4:3 live camera preview with swing-phase line in the lower-right corner (in local 2-player mode with two cameras, player 2's preview stacks above player 1's). Nothing is placed at the bottom centre, where the near player stands; the swing-phase line under the preview replaces the old bottom control reminder.
 - Components: point/game/set score, server and service court, training swing quality, color-coded contact feedback, corner camera preview, camera/tracker state, Esc pause hint.
 - Interactions: motion-controlled movement and arm-swing hit; keyboard fallback; Esc pause; R replay; H dominant-hand toggle; 1/2 demo point.
 - States: serve, rally, point result, waiting for next ball, tracking lost, training quality, finished match.
@@ -41,7 +41,7 @@
 ## Tutorial mode
 
 - Purpose: teach camera framing, torso movement, swing preparation, forehand, backhand, and serve before free practice.
-- Layout: reuse the match HUD without a new full-screen panel; replace the score plate with tutorial title and step count, use the lower-left feedback card for one short instruction, keep the annotated camera preview visible at lower right.
+- Layout: reuse the match HUD without a new full-screen panel; replace the score plate with tutorial title and step count, use a lower-left lesson card (instruction, progress bar, live camera reading, feedback), keep the annotated camera preview visible at lower right. Balls are not fed during lessons.
 - Components: six-step progress, movement-specific instruction, camera tracking state, colored pose skeleton and phase tag, completion message.
 - Interactions: stand in frame for step 1; move body both left and right for step 2; hold the prepared-arm pose for step 3; register forehand, backhand, and serve gestures for steps 4–6. Esc opens pause and camera settings; R restarts the lesson.
 - States: camera unavailable, framing detected, movement direction detected, arm prepared, gesture recognized, tutorial complete and free training.

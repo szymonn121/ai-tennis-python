@@ -65,7 +65,7 @@ except ImportError as exc:
 from config.settings import load_settings, save_settings
 from game.match import TennisMatch
 from game.scene import TennisScene
-from ui.hud import camera_status_text, scoreboard_text
+from ui.hud import camera_status_text, phase_text, reject_text, score_lines, scoreboard_text
 from ui.theme import CORAL, CREAM, DEEP, INK, MINT, OVERLAY, PANEL, TEAL, YELLOW, color
 from ui.widgets import DESIGN_ASPECT, pixel_position, rounded_panel
 from vision.tracker import CameraHub, PoseSample
@@ -77,13 +77,14 @@ DIFFICULTIES = ("łatwy", "normalny", "trudny", "ekspert")
 
 class AITennisApp(ShowBase):
     TUTORIAL_STEPS = (
-        ("USTAWIENIE W KADRZE", "Stań 1–2 m od kamery tak, by było widać barki, biodra i nadgarstki."),
-        ("RUCH TUŁOWIEM", "Przenieś tułów w lewo i prawo. Zawodnik powinien przesuwać się po korcie."),
-        ("PRZYGOTOWANIE", "Odprowadź rękę na bok i przytrzymaj pozycję, aż zobaczysz PEŁNY ZAMACH."),
-        ("FOREHAND", "Zamachnij się szybko przed sobą, przeprowadzając dłoń przez tułów."),
-        ("BACKHAND", "Odprowadź dłoń po drugiej stronie i wykonaj pełny, szybki zamach przez tułów."),
-        ("SERWIS", "Unieś rękę nad głowę i szybko opuść ją ruchem serwisowym."),
+        ("USTAWIENIE W KADRZE", "Stań 1,5–2,5 m od kamery, przodem do niej. Muszą być widoczne barki, biodra, łokieć i nadgarstek."),
+        ("RUCH TUŁOWIEM", "Przenieś tułów w lewo, a potem w prawo. Postać na korcie przesuwa się razem z Tobą."),
+        ("PRZYGOTOWANIE", "Odprowadź rękę z rakietą na bok i przytrzymaj ją nieruchomo, aż pasek się zapełni."),
+        ("FOREHAND", "Ręka po swojej stronie, przytrzymaj, potem szybko przeprowadź ją całym przedramieniem przed tułowiem."),
+        ("BACKHAND", "Przenieś rękę na drugą stronę tułowia, przytrzymaj i wykonaj zamach w stronę ręki dominującej."),
+        ("SERWIS", "Unieś rękę wysoko nad głowę, przytrzymaj i opuść ją szybko w dół i do przodu."),
     )
+    TUTORIAL_REPS = 2
 
     def __init__(self):
         self.window_size = (round(1280 * WINDOW_DPI_SCALE), round(720 * WINDOW_DPI_SCALE))
@@ -127,6 +128,10 @@ class AITennisApp(ShowBase):
         self.tutorial_progress = 0.0
         self.tutorial_move_hold = {"left": 0.0, "right": 0.0}
         self.tutorial_sides_seen = set()
+        self.tutorial_reps = 0
+        self.tutorial_feedback = ""
+        self.tutorial_feedback_until = 0.0
+        self.tutorial_status_text = ""
         self.calibration_player: int | None = None
         self.calibration_step = -1
         self.calibration_message = ""
@@ -144,63 +149,86 @@ class AITennisApp(ShowBase):
 
     def _new_match(self):
         mode = "training" if self.settings["mode"] == "tutorial" else self.settings["mode"]
-        return TennisMatch(mode, self.settings["difficulty"], self.settings["serve_power"])
+        match = TennisMatch(mode, self.settings["difficulty"], self.settings["serve_power"],
+                            hands=list(self.settings["dominant_hand"]))
+        if hasattr(self, "scene"):
+            self.scene.set_hands(self.settings["dominant_hand"])
+        return match
 
     def _reset_tutorial(self):
         self.tutorial_active = self.settings["mode"] == "tutorial"
         self.tutorial_complete = False
         self.tutorial_step = 0
         self.tutorial_progress = 0.0
+        self.tutorial_reps = 0
+        self.tutorial_feedback = ""
+        self.tutorial_feedback_until = 0.0
         self.tutorial_move_hold = {"left": 0.0, "right": 0.0}
         self.tutorial_sides_seen = set()
+        self.match.feeding_paused = self.tutorial_active
 
     def _advance_tutorial(self):
         self.tutorial_step += 1
         self.tutorial_progress = 0.0
+        self.tutorial_reps = 0
         self.tutorial_move_hold = {"left": 0.0, "right": 0.0}
         self.tutorial_sides_seen = set()
+        self._tutorial_say("Zaliczone! Następne ćwiczenie.", 1.6)
         if self.tutorial_step >= len(self.TUTORIAL_STEPS):
             self.tutorial_active = False
             self.tutorial_complete = True
-            self.match.message = "Samouczek ukończony. Możesz kontynuować swobodny trening."
+            self.match.feeding_paused = False
+            self.match.message = "Samouczek ukończony. Teraz odbijaj piłki podawane przez maszynę."
             self.match.message_until = self.match.time + 8.0
 
     def _build_hud(self):
         self.hud_frame = self.aspect2d.attachNewNode("match-hud")
-        self._ui_panel(self.hud_frame, 640, 60, 1280, 120, INK, 0, "hud-header", 30)
-        self._ui_text("AI TENNIS", 48, 57, 34, CREAM, TextNode.ALeft, True, self.hud_frame, 32)
-        self._ui_panel(self.hud_frame, 610, 60, 490, 82, DEEP, 20, "hud-score-card", 31)
-        self.score_label = self._ui_text("", 610, 53, 17, CREAM, TextNode.ACenter, True, self.hud_frame, 33, wordwrap=57)
-        self._ui_panel(self.hud_frame, 990, 60, 218, 54, TEAL, 27, "hud-camera-chip", 31)
-        self.status_label = self._ui_text("", 990, 54, 12, MINT, TextNode.ACenter, False, self.hud_frame, 33)
-        self.pause_button = self._ui_button(self.hud_frame, 1196, 60, 132, 54, "PAUZA  ·  ESC", self._toggle_menu, TEAL, CREAM, 15, 20)
-        self.hud_feedback_panel = self._ui_panel(self.hud_frame, 142, 553, 260, 82, YELLOW, 16, "hud-feedback-card", 31)
-        self.message_label = self._ui_text("", 142, 541, 13, INK, TextNode.ACenter, True, self.hud_frame, 33)
-        self.help_label = self._ui_text(
-            "ODPROWADŹ RĘKĘ NA BOK · PRZYTRZYMAJ · ZAMACHNIJ SIĘ PRZEZ TUŁÓW",
-            640, 691, 14, CREAM, TextNode.ACenter, True, self.hud_frame, 32,
-        )
+        parent = self.hud_frame
+        # Górny pasek bez pełnej belki: kort jest widoczny między elementami.
+        self._ui_panel(parent, 112, 44, 176, 48, INK, 24, "hud-logo", 30)
+        self._ui_text("AI TENNIS", 112, 52, 21, CREAM, TextNode.ACenter, True, parent, 32)
+        self._ui_panel(parent, 640, 46, 600, 76, INK, 20, "hud-score-card", 30)
+        self.score_label = self._ui_text("", 640, 46, 25, CREAM, TextNode.ACenter, True, parent, 33)
+        self.score_sub_label = self._ui_text("", 640, 72, 12, MINT, TextNode.ACenter, True, parent, 33)
+        self._ui_panel(parent, 1012, 44, 216, 48, TEAL, 24, "hud-camera-chip", 30)
+        self.status_dot = self._ui_panel(parent, 928, 44, 12, 12, CORAL, 6, "hud-status-dot", 32)
+        self.status_label = self._ui_text("", 1020, 49, 12, CREAM, TextNode.ACenter, True, parent, 33)
+        self.pause_button = self._ui_button(parent, 1196, 44, 132, 48, "PAUZA · ESC", self._toggle_menu, TEAL, CREAM, 14, 24)
+
+        # Karta komunikatów w lewym dolnym rogu (poza kortem i zawodnikiem).
+        self.hud_feedback_panel = self._ui_panel(parent, 162, 652, 284, 96, YELLOW, 18, "hud-feedback-card", 31)
+        self.message_label = self._ui_text("", 162, 640, 14, INK, TextNode.ACenter, True, parent, 33)
+
+        # Karta samouczka: tytuł, instrukcja, postęp i odczyt z kamery.
+        self.tutorial_card = parent.attachNewNode("tutorial-card")
+        tc = self.tutorial_card
+        self._ui_panel(tc, 168, 548, 300, 300, INK, 20, "tutorial-panel", 31)
+        self.tutorial_title = self._ui_text("", 36, 428, 18, YELLOW, TextNode.ALeft, True, tc, 33)
+        self.tutorial_text = self._ui_text("", 36, 456, 13, CREAM, TextNode.ALeft, False, tc, 33)
+        self.tutorial_bar_bg = self._ui_panel(tc, 168, 578, 264, 12, DEEP, 6, "tutorial-bar", 32)
+        self.tutorial_bar = self._ui_panel(tc, 168, 578, 264, 12, YELLOW, 6, "tutorial-bar-fill", 33)
+        self.tutorial_status = self._ui_text("", 36, 610, 12, MINT, TextNode.ALeft, True, tc, 33)
+        self.tutorial_feedback_label = self._ui_text("", 36, 662, 13, CORAL, TextNode.ALeft, True, tc, 33)
+        self.tutorial_card.hide()
         self.hud_frame.hide()
+
         self.preview_textures = [Texture("camera-preview-1"), Texture("camera-preview-2")]
-        self.preview_images = []
-        self.preview_labels = []
+        self.hud_preview_textures = self.preview_textures
+        self.preview_frame_ids = [-1, -1]
         preview_path = os.path.join(os.path.dirname(__file__), "game", "assets", "ui", "menu-court-background.png")
-        self.hud_camera_panel = self._ui_panel(self.hud_frame, 1150, 550, 216, 138, DEEP, 14, "hud-camera-preview-panel", 31)
-        self.hud_camera_title = self._ui_text("PODGLĄD KAMERY", 1150, 489, 11, MINT, TextNode.ACenter, True, self.hud_frame, 34)
-        self.hud_camera_image = self._ui_image(self.hud_frame, preview_path, 1150, 557, 196, 110, 33)
-        self.hud_camera_placeholder = self._ui_text("BRAK SYGNAŁU", 1150, 555, 12, CREAM, TextNode.ACenter, True, self.hud_frame, 34, wordwrap=18)
-        self.hud_camera_panel.hide()
-        self.hud_camera_title.hide()
-        self.hud_camera_image.hide()
-        self.hud_camera_placeholder.hide()
-        self.hud_camera_panel_2 = self._ui_panel(self.hud_frame, 1150, 550, 216, 138, DEEP, 14, "hud-camera-preview-panel-2", 31)
-        self.hud_camera_title_2 = self._ui_text("KAMERA 2", 1150, 489, 11, MINT, TextNode.ACenter, True, self.hud_frame, 34)
-        self.hud_camera_image_2 = self._ui_image(self.hud_frame, preview_path, 1150, 557, 196, 110, 33)
-        self.hud_camera_placeholder_2 = self._ui_text("BRAK OBRAZU", 1150, 555, 12, CREAM, TextNode.ACenter, True, self.hud_frame, 34, wordwrap=18)
-        self.hud_camera_panel_2.hide()
-        self.hud_camera_title_2.hide()
-        self.hud_camera_image_2.hide()
-        self.hud_camera_placeholder_2.hide()
+        # Podglądy kamer 4:3 w prawym dolnym rogu; w trybie 2 graczy jeden nad drugim.
+        self.hud_previews = []
+        for index, center_y in enumerate((604, 386)):
+            node = parent.attachNewNode(f"hud-preview-{index}")
+            accent = (TEAL, CORAL)[index]
+            self._ui_panel(node, 1166, center_y, 204, 206, DEEP, 16, f"hud-preview-panel-{index}", 31)
+            self._ui_panel(node, 1074, center_y - 89, 10, 10, accent, 5, f"hud-preview-dot-{index}", 34)
+            title = self._ui_text(f"GRACZ {index + 1}", 1084, center_y - 84, 11, MINT, TextNode.ALeft, True, node, 34)
+            image = self._ui_image(node, preview_path, 1166, center_y - 2, 184, 138, 33)
+            placeholder = self._ui_text("", 1166, center_y, 12, CREAM, TextNode.ACenter, True, node, 34, wordwrap=14)
+            phase = self._ui_text("", 1166, center_y + 90, 12, YELLOW, TextNode.ACenter, True, node, 34)
+            node.hide()
+            self.hud_previews.append({"node": node, "title": title, "image": image, "placeholder": placeholder, "phase": phase})
 
     def _pixel_pos(self, x: float, y: float) -> tuple[float, float]:
         return pixel_position(DESIGN_ASPECT, x, y)
@@ -283,7 +311,8 @@ class AITennisApp(ShowBase):
     def _build_menu(self):
         self.menu_frame = self.aspect2d.attachNewNode("menu-ui-root")
         background_path = os.path.join(os.path.dirname(__file__), "game", "assets", "ui", "menu-court-background.png")
-        self.menu_backdrop = self._ui_image(self.menu_frame, background_path, 640, 360, 1280, 720, -2)
+        # Lekko powiększone tło ukrywa jasny pasek na dolnej krawędzi grafiki.
+        self.menu_backdrop = self._ui_image(self.menu_frame, background_path, 640, 352, 1300, 736, -2)
 
         self.home_screen = self.menu_frame.attachNewNode("home-screen")
         self.camera_screen = self.menu_frame.attachNewNode("camera-screen")
@@ -352,41 +381,47 @@ class AITennisApp(ShowBase):
         self.preview_labels = []
         self.camera_card_labels = []
         self.camera_statuses = []
+        self.preview_phase_labels = []
+        preview_path = os.path.join(os.path.dirname(__file__), "game", "assets", "ui", "menu-court-background.png")
         for index, x in enumerate((332, 948)):
             self.camera_card_panels.append(self._ui_panel(parent, x, 333, 576, 384, DEEP, 20, f"camera-card-{index}", 8))
-            self.camera_card_labels.append(self._ui_text(f"GRACZ {index+1}  ·  KAMERA {self.settings[f'camera_{index+1}']}", x, 171, 16, CREAM, TextNode.ACenter, True, parent, 16))
-            self.preview_frames.append(self._ui_panel(parent, x, 302, 526, 210, INK, 12, f"preview-frame-{index}", 10))
-            image = self._ui_image(parent, os.path.join(os.path.dirname(__file__), "game", "assets", "ui", "menu-court-background.png"), x, 302, 390, 210, 14)
+            self.camera_card_labels.append(self._ui_text(f"GRACZ {index+1}", x, 171, 16, CREAM, TextNode.ACenter, True, parent, 16))
+            self.preview_frames.append(self._ui_panel(parent, x, 296, 526, 220, INK, 12, f"preview-frame-{index}", 10))
+            # Obraz 4:3 bez zniekształceń.
+            image = self._ui_image(parent, preview_path, x, 296, 280, 210, 14)
             image.hide()
             self.preview_images.append(image)
-            self.preview_labels.append(self._ui_text(f"KAMERA {index+1}\nBRAK SYGNAŁU", x, 294, 18, MINT, TextNode.ACenter, True, parent, 17))
+            self.preview_labels.append(self._ui_text(f"KAMERA {index+1}\nBRAK SYGNAŁU", x, 288, 18, MINT, TextNode.ACenter, True, parent, 17))
+            self.preview_phase_labels.append(self._ui_text("", x, 420, 13, YELLOW, TextNode.ACenter, True, parent, 17))
             self.camera_card_labels[-1].setBin("fixed", 17)
 
-        self.camera1_button = self._ui_button(parent, 205, 442, 210, 50, "", lambda: self._cycle_camera(1), TEAL, CREAM, 15, 15, "camera-one", 20)
-        self.camera1_label = self._ui_text("KAMERA 1  ·  0", 205, 448, 15, CREAM, TextNode.ACenter, True, parent, 26)
-        self.hand1_button = self._ui_button(parent, 458, 442, 210, 50, "", lambda: self._toggle_hand(0), TEAL, CREAM, 15, 15, "hand-one", 20)
-        self.hand1_label = self._ui_text("RĘKA 1  ·  PRAWA", 458, 448, 15, CREAM, TextNode.ACenter, True, parent, 26)
-        self.calibrate1_button = self._ui_button(parent, 332, 500, 300, 48, "KALIBRUJ GRACZA 1", lambda: self._begin_calibration(0), YELLOW, INK, 15, 16, "calibrate-one", 20)
-        self.camera2_button = self._ui_button(parent, 821, 442, 210, 50, "", lambda: self._cycle_camera(2), TEAL, CREAM, 15, 15, "camera-two", 20)
-        self.camera2_label = self._ui_text("KAMERA 2  ·  1", 821, 448, 15, CREAM, TextNode.ACenter, True, parent, 26)
-        self.hand2_button = self._ui_button(parent, 1074, 442, 210, 50, "", lambda: self._toggle_hand(1), TEAL, CREAM, 15, 15, "hand-two", 20)
-        self.hand2_label = self._ui_text("RĘKA 2  ·  PRAWA", 1074, 448, 15, CREAM, TextNode.ACenter, True, parent, 26)
-        self.calibrate2_button = self._ui_button(parent, 948, 500, 300, 48, "KALIBRUJ GRACZA 2", lambda: self._begin_calibration(1), YELLOW, INK, 15, 16, "calibrate-two", 20)
+        self.camera1_button = self._ui_button(parent, 205, 452, 210, 46, "", lambda: self._cycle_camera(1), TEAL, CREAM, 15, 15, "camera-one", 20)
+        self.camera1_label = self._ui_text("KAMERA 1  ·  0", 205, 457, 14, CREAM, TextNode.ACenter, True, parent, 26)
+        self.hand1_button = self._ui_button(parent, 458, 452, 210, 46, "", lambda: self._toggle_hand(0), TEAL, CREAM, 15, 15, "hand-one", 20)
+        self.hand1_label = self._ui_text("RĘKA 1  ·  PRAWA", 458, 457, 14, CREAM, TextNode.ACenter, True, parent, 26)
+        self.calibrate1_button = self._ui_button(parent, 332, 502, 300, 42, "KALIBRUJ GRACZA 1", lambda: self._begin_calibration(0), YELLOW, INK, 14, 16, "calibrate-one", 20)
+        self.camera2_button = self._ui_button(parent, 821, 452, 210, 46, "", lambda: self._cycle_camera(2), TEAL, CREAM, 15, 15, "camera-two", 20)
+        self.camera2_label = self._ui_text("KAMERA 2  ·  1", 821, 457, 14, CREAM, TextNode.ACenter, True, parent, 26)
+        self.hand2_button = self._ui_button(parent, 1074, 452, 210, 46, "", lambda: self._toggle_hand(1), TEAL, CREAM, 15, 15, "hand-two", 20)
+        self.hand2_label = self._ui_text("RĘKA 2  ·  PRAWA", 1074, 457, 14, CREAM, TextNode.ACenter, True, parent, 26)
+        self.calibrate2_button = self._ui_button(parent, 948, 502, 300, 42, "KALIBRUJ GRACZA 2", lambda: self._begin_calibration(1), YELLOW, INK, 14, 16, "calibrate-two", 20)
 
-        self.shared_button = self._ui_button(parent, 190, 590, 250, 58, "", self._toggle_shared_camera, TEAL, CREAM, 14, 18, "shared-camera", 20)
-        self.shared_label = self._ui_text("JEDNA KAMERA · LEWA / PRAWA", 190, 597, 13, CREAM, TextNode.ACenter, True, parent, 26)
-        self.mirror_button = self._ui_button(parent, 460, 590, 260, 58, "", self._toggle_mirror_camera, TEAL, CREAM, 14, 18, "mirror-camera", 20)
-        self.mirror_label = self._ui_text("LUSTRZANE · WŁĄCZONE", 460, 597, 13, CREAM, TextNode.ACenter, True, parent, 26)
-        self.refresh_button = self._ui_button(parent, 735, 590, 200, 58, "ODŚWIEŻ LISTĘ", self._refresh_cameras, TEAL, CREAM, 14, 18, "refresh-cameras", 20)
-        self.camera_button = self._ui_button(parent, 1035, 590, 300, 58, "", self._toggle_cameras, YELLOW, INK, 16, 18, "toggle-camera", 20)
-        self.camera_button_label = self._ui_text("WŁĄCZ ŚLEDZENIE", 1035, 597, 15, INK, TextNode.ACenter, True, parent, 26)
-        self.menu_status = self._ui_text("", 640, 681, 13, MINT, TextNode.ACenter, False, parent, 24, wordwrap=116)
+        self.shared_button = self._ui_button(parent, 160, 590, 240, 58, "", self._toggle_shared_camera, TEAL, CREAM, 14, 18, "shared-camera", 20)
+        self.shared_label = self._ui_text("JEDNA KAMERA · LEWA / PRAWA", 160, 596, 12, CREAM, TextNode.ACenter, True, parent, 26)
+        self.mirror_button = self._ui_button(parent, 400, 590, 220, 58, "", self._toggle_mirror_camera, TEAL, CREAM, 14, 18, "mirror-camera", 20)
+        self.mirror_label = self._ui_text("LUSTRO · WŁĄCZONE", 400, 596, 12, CREAM, TextNode.ACenter, True, parent, 26)
+        self.rotate_button = self._ui_button(parent, 622, 590, 204, 58, "", self._toggle_rotate_camera, TEAL, CREAM, 14, 18, "rotate-camera", 20)
+        self.rotate_label = self._ui_text("OBRÓT 180° · NIE", 622, 596, 12, CREAM, TextNode.ACenter, True, parent, 26)
+        self.refresh_button = self._ui_button(parent, 830, 590, 192, 58, "ODŚWIEŻ LISTĘ", self._refresh_cameras, TEAL, CREAM, 13, 18, "refresh-cameras", 20)
+        self.camera_button = self._ui_button(parent, 1080, 590, 284, 58, "", self._toggle_cameras, YELLOW, INK, 16, 18, "toggle-camera", 20)
+        self.camera_button_label = self._ui_text("WŁĄCZ ŚLEDZENIE", 1080, 597, 15, INK, TextNode.ACenter, True, parent, 26)
+        self.menu_status = self._ui_text("", 640, 662, 13, MINT, TextNode.ACenter, False, parent, 24, wordwrap=116)
 
         self.calibration_overlay = parent.attachNewNode("calibration-overlay")
         self._ui_panel(self.calibration_overlay, 640, 360, 1280, 720, OVERLAY, 0, "calibration-dim", 40)
         self._ui_panel(self.calibration_overlay, 640, 360, 780, 408, INK, 24, "calibration-card", 42)
         self.calibration_heading = self._ui_text("KALIBRACJA  ·  GRACZ 1", 640, 220, 32, CREAM, TextNode.ACenter, True, self.calibration_overlay, 45)
-        self._ui_text("Stań w kadrze, potem wykonaj każdy zamach wyraźnie.", 640, 268, 16, MINT, TextNode.ACenter, False, self.calibration_overlay, 45)
+        self._ui_text("Stań w kadrze, potem wykonaj każdy zamach: przygotuj, przytrzymaj, uderz.", 640, 268, 16, MINT, TextNode.ACenter, False, self.calibration_overlay, 45)
         self.calibration_steps = []
         for index, (name, x) in enumerate(zip(("GOTOWOŚĆ", "FOREHAND", "BACKHAND", "SERWIS"), (376, 552, 728, 904))):
             item = self._ui_button(self.calibration_overlay, x, 320, 148, 48, name, lambda: None, DEEP, MINT, 12, 17, f"calibration-step-{index}", 45)
@@ -402,7 +437,7 @@ class AITennisApp(ShowBase):
         self._ui_panel(parent, 640, 360, 1280, 720, OVERLAY, 0, "pause-dim", 2)
         self._ui_panel(parent, 640, 360, 520, 552, INK, 24, "pause-card", 8)
         self._ui_text("PAUZA", 640, 155, 44, CREAM, TextNode.ACenter, True, parent, 14)
-        self.pause_score = self._ui_text("", 640, 203, 16, MINT, TextNode.ACenter, False, parent, 14)
+        self.pause_score = self._ui_text("", 640, 196, 14, MINT, TextNode.ACenter, True, parent, 14)
         self.resume_button = self._ui_button(parent, 640, 274, 374, 68, "WRÓĆ DO MECZU", self._return_to_game, YELLOW, INK, 19, 18, "resume-game", 15)
         self.pause_camera_button = self._ui_button(parent, 640, 365, 374, 62, "USTAWIENIA KAMERY", self._open_camera_setup, TEAL, CREAM, 17, 18, "pause-camera", 15)
         self.pause_restart_button = self._ui_button(parent, 640, 450, 374, 62, "ROZPOCZNIJ PONOWNIE", self._restart_from_pause, TEAL, CREAM, 17, 18, "pause-restart", 15)
@@ -644,7 +679,8 @@ class AITennisApp(ShowBase):
         self.hand1_label.setText(f"RĘKA 1  ·  {self.settings['dominant_hand'][0].upper()}")
         self.hand2_label.setText(f"RĘKA 2  ·  {self.settings['dominant_hand'][1].upper()}")
         self.shared_label.setText("JEDNA KAMERA  ·  LEWA / PRAWA" if self.settings["shared_camera"] else "OSOBNA KAMERA DLA GRACZA 2")
-        self.mirror_label.setText("LUSTRZANE · WŁĄCZONE" if self.settings["mirror_preview"] else "LUSTRZANE · WYŁĄCZONE")
+        self.mirror_label.setText("LUSTRO · WŁĄCZONE" if self.settings["mirror_preview"] else "LUSTRO · WYŁĄCZONE")
+        self.rotate_label.setText("OBRÓT 180° · TAK" if self.settings["rotate_camera_180"] else "OBRÓT 180° · NIE")
         self.camera_button_label.setText("ZATRZYMAJ ŚLEDZENIE" if self.camera_enabled else "WŁĄCZ ŚLEDZENIE")
         self.camera_button["panel"].setColor(*(TEAL if self.camera_enabled else YELLOW))
         self.camera_button_label.setFg(CREAM if self.camera_enabled else INK)
@@ -681,9 +717,21 @@ class AITennisApp(ShowBase):
             camera_message = "Kamera wyłączona. Klawiatura pozostaje dostępna."
             short_status = "KAMERA WYŁĄCZONA  ·  KLAWIATURA DOSTĘPNA"
         self.home_status.setText(short_status.upper())
-        self.menu_status.setText(f"{self.camera_hub.scan_status}\n{camera_message}")
+        layout = self.camera_hub.layout
+        if layout == "dual":
+            layout_text = (f"Dwie kamery: gracz 1 → kamera {self.settings['camera_1']}, "
+                           f"gracz 2 → kamera {self.settings['camera_2']}.")
+        elif layout == "shared":
+            layout_text = "Wspólna kamera: lewa połowa podglądu to gracz 1, prawa to gracz 2."
+        else:
+            layout_text = ""
+        self.menu_status.setText(f"{self.camera_hub.scan_status}  ·  {camera_message}" + (f"\n{layout_text}" if layout_text else ""))
         self.motion_badge.setText("KAMERA AKTYWNA" if self.camera_enabled else "TRYB RUCHOWY")
-        self.pause_score.setText(scoreboard_text(self.match).replace("\n", "   ·   ") if self.game_started else "MECZ NIEZAKOŃCZONY")
+        if self.game_started:
+            main_line, sub_line = score_lines(self.match, self.settings["mode"] == "local")
+            self.pause_score.setText(main_line.replace("● ", "").replace(" ●", "") + "\n" + sub_line)
+        else:
+            self.pause_score.setText("MECZ NIEZAKOŃCZONY")
 
         if self.calibration_player is not None or self.calibration_finished:
             player = self.calibration_player if self.calibration_player is not None else self.calibration_completed_player
@@ -697,15 +745,21 @@ class AITennisApp(ShowBase):
                 active_step = max(0, min(self.calibration_step, 3))
                 instructions = (
                     "Stań w kadrze i utrzymaj pozycję gotowości przez chwilę.",
-                    "Wykonaj szybki forehand przed tułowiem.",
-                    "Wykonaj szybki backhand przez tułów.",
-                    "Unieś dłoń nad głowę i wykonaj ruch serwisowy.",
+                    "Forehand: ręka po swojej stronie, przytrzymaj, szybko przed tułowiem.",
+                    "Backhand: ręka po drugiej stronie, przytrzymaj, zamach przez tułów.",
+                    "Serwis: ręka nad głową, przytrzymaj, szybko w dół i do przodu.",
                 )
+                sample = self._tracking_sample(self.calibration_player) if self.calibration_player is not None else None
+                if sample is not None and sample.phase in ("przygotowanie", "uzbrojony", "odrzucony", "ramie"):
+                    live = phase_text(sample)
+                else:
+                    live = ""
                 if self.calibration_message.startswith("Oczekuję"):
                     self.calibration_instruction.setText(self.calibration_message)
                 else:
                     self.calibration_instruction.setText(instructions[active_step])
-                self.calibration_progress.setText(f"KROK {max(1, active_step)} Z 3  ·  {self.calibration_message.upper()}")
+                progress = f"KROK {max(1, active_step)} Z 3  ·  {self.calibration_message.upper()}"
+                self.calibration_progress.setText(progress + (f"\nKAMERA: {live}" if live else ""))
                 self._set_button(self.calibration_cancel_button, "ANULUJ KALIBRACJĘ", YELLOW, INK)
             for index, item in enumerate(self.calibration_steps):
                 completed = self.calibration_finished or index < active_step
@@ -863,9 +917,10 @@ class AITennisApp(ShowBase):
             return
         self.settings["dominant_hand"][player] = "lewa" if self.settings["dominant_hand"][player] == "prawa" else "prawa"
         self._save()
-        if self.camera_enabled:
-            # Zachowaj podgląd i przekaż nową rękę dominującą trackerowi.
-            self._restart_cameras()
+        # Nowa ręka trafia do detektora bez restartu kamery.
+        self.camera_hub.set_hands(self.settings["dominant_hand"])
+        self.match.hands = list(self.settings["dominant_hand"])
+        self.scene.set_hands(self.settings["dominant_hand"])
         self.menu_status.setText(f"Gracz {player + 1}: ręka dominująca {self.settings['dominant_hand'][player]}.")
         self._sync_menu()
 
@@ -903,10 +958,11 @@ class AITennisApp(ShowBase):
                 if self.settings["camera_1"] not in detected:
                     self.settings["camera_1"] = detected[0]
                 if self.settings["camera_2"] not in detected:
-                    self.settings["camera_2"] = detected[0]
+                    others = [index for index in detected if index != self.settings["camera_1"]]
+                    self.settings["camera_2"] = others[0] if others else detected[0]
                 self._save()
-                # Motion control is the primary input. Start the first available
-                # local camera automatically; the menu can still stop it.
+                # Sterowanie ruchem jest głównym wejściem: pierwsza dostępna kamera
+                # startuje automatycznie, a menu nadal pozwala ją zatrzymać.
                 self._restart_cameras()
         for player in range(2):
             sample = self.camera_hub.latest_for_player(player) if self.camera_enabled else None
@@ -919,7 +975,7 @@ class AITennisApp(ShowBase):
                     self.swing_seen[player] = sample.swing_id
                     event_type = sample.swing_type
                     raw_speed = sample.swing_speed
-                    raw_reach = self._sample_reach(player, sample)
+                    raw_reach = sample.swing_reach
                     calibration = self.settings["calibration"][player]
                     calibrated_speed = calibration.get("swing_speed", {}).get(event_type, 0.0)
                     if self.calibration_player != player and calibrated_speed > 0.0:
@@ -927,7 +983,7 @@ class AITennisApp(ShowBase):
                     else:
                         speed = raw_speed
                     calibrated_reach = calibration.get("swing_reach", {}).get(event_type, 0.0)
-                    reach = max(0.72, min(1.35, raw_reach / calibrated_reach)) if calibrated_reach > 0 else 1.0
+                    reach = max(0.8, min(1.2, raw_reach / calibrated_reach)) if calibrated_reach > 0 else 1.0
                     events[player] = {
                         "type": event_type,
                         "speed": speed,
@@ -935,7 +991,9 @@ class AITennisApp(ShowBase):
                         "reach": reach,
                         "raw_reach": raw_reach,
                         "direction": sample.swing_direction,
+                        "confidence": sample.swing_confidence,
                         "time": sample.timestamp,
+                        "source": "camera",
                     }
                 self._update_calibration(player, sample, events.get(player))
         if self.in_menu:
@@ -992,43 +1050,69 @@ class AITennisApp(ShowBase):
     def _update_tutorial(self, dt: float, swings: dict[int, dict]) -> None:
         if not self.tutorial_active:
             return
-        sample = self.latest_samples.get(0)
-        now = time.monotonic()
-        tracking = (
-            self.camera_enabled
-            and sample is not None
-            and now - sample.timestamp < 0.6
-            and sample.confidence >= 0.42
-        )
+        sample = self._tracking_sample(0)
+        hand = "right" if self.settings["dominant_hand"][0] == "prawa" else "left"
+        if not self.camera_enabled:
+            self.tutorial_status_text = "KAMERA WYŁĄCZONA · ESC → USTAWIENIA KAMERY"
+            self.tutorial_progress = 0.0
+            return
+        if sample is None:
+            self.tutorial_status_text = "NIE WIDZĘ SYLWETKI · STAŃ PRZODEM DO KAMERY"
+            self.tutorial_progress = 0.0
+            return
         if self.tutorial_step == 0:
-            in_frame = tracking and 0.08 <= sample.center_x <= 0.92 and sample.torso_height >= 0.14
-            self.tutorial_progress = self.tutorial_progress + dt if in_frame else 0.0
-            if self.tutorial_progress >= 0.9:
+            joints = {
+                "BARKI": ("left_shoulder", "right_shoulder"),
+                "BIODRA": ("left_hip", "right_hip"),
+                "ŁOKIEĆ": (f"{hand}_elbow",),
+                "NADGARSTEK": (f"{hand}_wrist",),
+            }
+            missing = [label for label, names in joints.items()
+                       if min(sample.visibility.get(name, 0.0) for name in names) < 0.5]
+            in_frame = not missing and 0.08 <= sample.center_x <= 0.92
+            self.tutorial_progress = min(1.0, self.tutorial_progress + dt / 1.2) if in_frame else 0.0
+            self.tutorial_status_text = "WIDOCZNE: BARKI · BIODRA · ŁOKIEĆ · NADGARSTEK" if not missing else "NIE WIDAĆ: " + " · ".join(missing)
+            if self.tutorial_progress >= 1.0:
                 self._advance_tutorial()
         elif self.tutorial_step == 1:
-            if not tracking:
-                self.tutorial_move_hold = {"left": 0.0, "right": 0.0}
-                return
             movement = self.camera_movement[0]
-            self.tutorial_move_hold["left"] = self.tutorial_move_hold["left"] + dt if movement < -1.2 else 0.0
-            self.tutorial_move_hold["right"] = self.tutorial_move_hold["right"] + dt if movement > 1.2 else 0.0
-            for side in ("left", "right"):
-                if self.tutorial_move_hold[side] >= 0.22:
+            for side, active in (("left", movement < -1.2), ("right", movement > 1.2)):
+                self.tutorial_move_hold[side] = self.tutorial_move_hold[side] + dt if active else 0.0
+                if self.tutorial_move_hold[side] >= 0.25:
                     self.tutorial_sides_seen.add(side)
+            left = "OK" if "left" in self.tutorial_sides_seen else "—"
+            right = "OK" if "right" in self.tutorial_sides_seen else "—"
+            self.tutorial_status_text = f"W LEWO: {left}   ·   W PRAWO: {right}"
+            self.tutorial_progress = len(self.tutorial_sides_seen) / 2.0
             if self.tutorial_sides_seen == {"left", "right"}:
                 self._advance_tutorial()
         elif self.tutorial_step == 2:
-            if tracking and sample.phase == "PELNY ZAMACH":
-                self.tutorial_progress += dt
+            if sample.phase == "uzbrojony":
+                self.tutorial_progress = min(1.0, self.tutorial_progress + dt / 0.25)
+            elif sample.phase == "przygotowanie":
+                self.tutorial_progress = 0.6 * sample.hold_progress
             else:
                 self.tutorial_progress = 0.0
-            if self.tutorial_progress >= 0.30:
+            self.tutorial_status_text = phase_text(sample)
+            if self.tutorial_progress >= 1.0:
                 self._advance_tutorial()
         else:
-            expected = {3: "forehand", 4: "backhand", 5: "serwis"}.get(self.tutorial_step)
+            expected = {3: "forehand", 4: "backhand", 5: "serwis"}[self.tutorial_step]
             event = swings.get(0)
-            if expected and event and event.get("type") == expected:
-                self._advance_tutorial()
+            if event and event.get("source") == "camera":
+                if event.get("type") == expected:
+                    self.tutorial_reps += 1
+                    if self.tutorial_reps >= self.TUTORIAL_REPS:
+                        self._advance_tutorial()
+                        return
+                    self._tutorial_say(f"Dobrze! {self.tutorial_reps}/{self.TUTORIAL_REPS} · jeszcze raz.", 1.8)
+                else:
+                    names = {"forehand": "forehand", "backhand": "backhand", "serwis": "serwis"}
+                    self._tutorial_say(f"Wykryto {names.get(event.get('type'), 'inny ruch')} · ćwiczymy {expected}.", 2.4)
+            elif sample.reject_reason:
+                self._tutorial_say(reject_text(sample.reject_reason), 1.4)
+            self.tutorial_progress = self.tutorial_reps / self.TUTORIAL_REPS
+            self.tutorial_status_text = f"POWTÓRZENIA {self.tutorial_reps}/{self.TUTORIAL_REPS}  ·  {phase_text(sample)}"
 
     def _sample_reach(self, player: int, sample: PoseSample) -> float:
         hand_side = "right" if self.settings["dominant_hand"][player] == "prawa" else "left"
@@ -1039,142 +1123,71 @@ class AITennisApp(ShowBase):
         return math.hypot(wrist[0] - shoulder[0], wrist[1] - shoulder[1]) / max(0.12, sample.torso_height)
 
     def _position_hud_camera(self, index: int, center_x: float) -> None:
-        if index == 0:
-            nodes = (
-                (self.hud_camera_panel, 550),
-                (self.hud_camera_title, 489),
-                (self.hud_camera_image, 557),
-                (self.hud_camera_placeholder, 555),
-            )
-        else:
-            nodes = (
-                (self.hud_camera_panel_2, 550),
-                (self.hud_camera_title_2, 489),
-                (self.hud_camera_image_2, 557),
-                (self.hud_camera_placeholder_2, 555),
-            )
-        for node, y in nodes:
-            x_pos, z_pos = self._pixel_pos(center_x, y)
-            if node in (self.hud_camera_title, self.hud_camera_placeholder,
-                        self.hud_camera_title_2, self.hud_camera_placeholder_2):
-                node.setPos(x_pos, z_pos)
-            else:
-                node.setPos(x_pos, 0, z_pos)
+        """Zachowane dla zgodności; podglądy mają teraz stałe miejsca w HUD."""
+        return None
 
     def _update_preview(self):
         camera_screen_active = self.in_menu and self.menu_mode == "camera"
-        hud_preview_active = self.game_started and not self.in_menu
-        active_count = 2 if self.settings["mode"] == "local" else 1
-        hud_panels = (self.hud_camera_panel, self.hud_camera_panel_2)
-        hud_titles = (self.hud_camera_title, self.hud_camera_title_2)
-        hud_images = (self.hud_camera_image, self.hud_camera_image_2)
-        hud_placeholders = (self.hud_camera_placeholder, self.hud_camera_placeholder_2)
-        centers = (930, 1150) if active_count == 2 else (1150, 1150)
-        self._position_hud_camera(0, centers[0])
-        self._position_hud_camera(1, centers[1])
-
-        if not camera_screen_active:
-            for image in self.preview_images:
-                image.hide()
-            for label in self.preview_labels:
-                label.hide()
-
-        if hud_preview_active:
-            for index in range(2):
-                if index >= active_count:
-                    hud_panels[index].hide()
-                    hud_titles[index].hide()
-                    hud_images[index].hide()
-                    hud_placeholders[index].hide()
-                    continue
-
-                hud_panels[index].show()
-                hud_titles[index].show()
-                camera_id = self.settings[f"camera_{index + 1}"]
-                if index == 1 and (
-                    self.settings["shared_camera"] or camera_id == self.settings["camera_1"]
-                ):
-                    camera_id = self.settings["camera_1"]
-                camera_name = self.camera_hub.camera_names.get(camera_id)
-                hud_titles[index].setText(camera_name.upper() if camera_name else f"KAMERA {index + 1}")
-                hud_images[index].hide()
-                hud_placeholders[index].setText("SZUKAM OBRAZU?" if self.camera_enabled else "KAMERA WY??CZONA")
-                hud_placeholders[index].show()
-        else:
-            for panel, title, image, placeholder in zip(hud_panels, hud_titles, hud_images, hud_placeholders):
-                panel.hide()
-                title.hide()
-                image.hide()
-                placeholder.hide()
-
-        if not camera_screen_active and not hud_preview_active:
+        hud_active = self.game_started and not self.in_menu
+        local = self.settings["mode"] == "local"
+        layout = self.camera_hub.layout if self.camera_enabled else "off"
+        # Przy wspólnej kamerze w HUD wystarczy jeden podgląd z oboma graczami.
+        hud_count = 1 if (not local or layout == "shared") else 2
+        for index, preview in enumerate(self.hud_previews):
+            show = hud_active and index < hud_count
+            preview["node"].show() if show else preview["node"].hide()
+        if not camera_screen_active and not hud_active:
             return
 
-        if camera_screen_active:
-            for index, label in enumerate(self.preview_labels):
-                if index >= active_count:
-                    self.preview_images[index].hide()
-                    label.setText("DOST?PNY W\nTRYBIE 2 GRACZY")
-                    label.show()
-                elif not self.camera_enabled:
-                    self.preview_images[index].hide()
-                    label.setText(f"KAMERA {index + 1}\nW??CZ ?LEDZENIE")
-                    label.show()
-                else:
-                    self.preview_images[index].hide()
-                    label.setText(f"KAMERA {index + 1}\nSZUKAM OBRAZU?")
-                    label.show()
-
-        if not self.camera_enabled:
-            return
-
-        try:
-            import cv2
-
-            snapshots = self.camera_hub.camera_snapshots()
-            shared_preview = (
-                self.settings["mode"] == "local"
-                and (
-                    self.settings["shared_camera"]
-                    or self.settings["camera_1"] == self.settings["camera_2"]
-                )
-            )
-            for index in range(active_count):
-                snapshot_index = 0 if shared_preview and index == 1 else index
-                frame = snapshots[snapshot_index].image if snapshot_index < len(snapshots) else None
-                if frame is None:
-                    if camera_screen_active:
-                        self.preview_images[index].hide()
-                        self.preview_labels[index].setText(f"KAMERA {index + 1}\nBRAK OBRAZU")
-                        self.preview_labels[index].show()
-                    if hud_preview_active:
-                        hud_images[index].hide()
-                        hud_placeholders[index].setText("BRAK OBRAZU")
-                        hud_placeholders[index].show()
-                    continue
-
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                height, width = rgb.shape[:2]
-                texture = self.preview_textures[index]
-                if texture.getXSize() != width or texture.getYSize() != height:
-                    texture.setup2dTexture(width, height, Texture.T_unsigned_byte, Texture.F_rgb8)
-                texture.setRamImage(rgb.tobytes())
+        for index in range(2):
+            active = index == 0 or local
+            snapshot = self.camera_hub.snapshot_for_player(index) if (self.camera_enabled and active) else None
+            sample = self.camera_hub.latest_for_player(index) if snapshot is not None else None
+            has_image = False
+            try:
+                has_image = self._upload_preview(index, snapshot)
+            except Exception as exc:
                 if camera_screen_active:
-                    self.preview_images[index].setImage(texture)
-                    self.preview_images[index].show()
-                    self.preview_labels[index].hide()
-                if hud_preview_active:
-                    hud_images[index].setImage(texture)
-                    hud_images[index].show()
-                    hud_placeholders[index].hide()
-        except Exception as exc:
+                    self.menu_status.setText(f"Podgląd kamery niedostępny: {exc}")
+            if not active:
+                placeholder = "DOSTĘPNY W\nTRYBIE 2 GRACZY"
+            elif not self.camera_enabled:
+                placeholder = f"KAMERA {index + 1}\nWŁĄCZ ŚLEDZENIE"
+            elif snapshot is not None and snapshot.error:
+                placeholder = snapshot.error.upper()
+            else:
+                placeholder = f"KAMERA {index + 1}\nURUCHAMIANIE…"
+            phase = phase_text(sample) if sample is not None else ("STAŃ W KADRZE" if has_image else "")
+
             if camera_screen_active:
-                self.menu_status.setText(f"Podgl?d kamery niedost?pny: {exc}")
-            if hud_preview_active:
-                for index in range(active_count):
-                    hud_images[index].hide()
-                    hud_placeholders[index].setText("PODGL?D NIEDOST?PNY")
-                    hud_placeholders[index].show()
+                image = self.preview_images[index]
+                label = self.preview_labels[index]
+                if has_image:
+                    self._set_preview_texture(image, self.preview_textures[index], 14)
+                    image.show()
+                    label.hide()
+                else:
+                    image.hide()
+                    label.setText(placeholder)
+                    label.show()
+                self.preview_phase_labels[index].setText(phase if active else "")
+            if hud_active and index < hud_count:
+                preview = self.hud_previews[index]
+                preview["title"].setText(self._camera_title(index)[:26])
+                if has_image:
+                    self._set_preview_texture(preview["image"], self.preview_textures[index], 33)
+                    preview["image"].show()
+                    preview["placeholder"].hide()
+                else:
+                    preview["image"].hide()
+                    preview["placeholder"].setText(placeholder if self.camera_enabled else "KAMERA WYŁĄCZONA\nKLAWIATURA DZIAŁA")
+                    preview["placeholder"].show()
+                if layout == "shared":
+                    texts = [phase_text(self.camera_hub.latest_for_player(p), short=True).split(" · ")[0] for p in range(2)]
+                    preview["phase"].setText(f"G1 {texts[0]}  ·  G2 {texts[1]}"[:34])
+                else:
+                    short = phase_text(sample, short=True) if sample is not None else phase
+                    preview["phase"].setText(short[:32])
 
     def _update(self, task):
         current = ClockObject.getGlobalClock().getFrameTime()
@@ -1186,6 +1199,11 @@ class AITennisApp(ShowBase):
             self.last_swing_events = {}
             movement, depth = self._body_controls()
             self._update_tutorial(dt, swings)
+            if self.tutorial_active:
+                # Podczas lekcji zamachy animują postać, ale nie uruchamiają piłek.
+                for player, event in swings.items():
+                    self.match.swing_anim[player] = (event.get("type", "forehand") if event.get("type") != "manual" else "forehand", self.match.time)
+                swings = {}
             self.match.update(dt, movement, swings, current, depth)
             if self.match.phase == "finished" and not self.results_visible:
                 self._show_results()
@@ -1198,16 +1216,21 @@ class AITennisApp(ShowBase):
                     "let": (0.98, 0.77, 0.30, 1),
                     "point": (1.0, 0.84, 0.35, 1),
                     "win": (0.78, 0.75, 1.0, 1),
+                    "bounce": (1.0, 0.96, 0.85, 1),
                 }
-                self.scene.flash(event[2], colors.get(event[1], colors["hit"]), 0.8 if event[1] in ("point", "win") else 0.48)
-            marker = self.match.target_marker
+                size = 0.8 if event[1] in ("point", "win") else 0.42
+                self.scene.flash(event[2], colors.get(event[1], colors["hit"]), size, kind=event[1])
+            self.scene.match_time = self.match.time
+            ball_visible = not self.tutorial_active
             self.scene.update(
                 self.match.ball,
                 self.match.positions,
                 self.match.depths,
                 self.match.racket_angles,
-                marker[0] if marker else None,
-                marker[1] if marker else 1,
+                self.match.target_marker,
+                swings=self.match.swing_anim,
+                prepared=[self._prepared_kind(0), self._prepared_kind(1) if self.settings["mode"] == "local" else ""],
+                ball_visible=ball_visible,
             )
         self._update_preview()
         self._update_hud()
@@ -1216,38 +1239,119 @@ class AITennisApp(ShowBase):
     def _update_hud(self):
         if not self.game_started:
             return
+        local = self.settings["mode"] == "local"
         if self.tutorial_active:
             title, instruction = self.TUTORIAL_STEPS[self.tutorial_step]
-            self.score_label.setText(f"SAMOUCZEK  ·  KROK {self.tutorial_step + 1} / {len(self.TUTORIAL_STEPS)}\n{title}")
-            if self.tutorial_step == 1:
-                left = "OK" if "left" in self.tutorial_sides_seen else "RUSZ SIĘ"
-                right = "OK" if "right" in self.tutorial_sides_seen else "RUSZ SIĘ"
-                instruction = f"Przenieś tułów w lewo i prawo.\nLEWO: {left}  ·  PRAWO: {right}"
-            message = instruction
-        elif self.tutorial_complete:
-            self.score_label.setText("SAMOUCZEK UKOŃCZONY\nMOŻESZ TRENOWAĆ DALEJ")
-            message = "Wykonałeś wszystkie ćwiczenia. Zostań na korcie, by trenować odbicia."
-        else:
-            self.score_label.setText(scoreboard_text(self.match).upper())
-            message = self.match.message if not self.results_visible else ""
-        self.status_label.setText(camera_status_text(self.camera_enabled, self.camera_hub, self.settings["mode"] == "local").upper())
-        self.message_label.setText(textwrap.fill(message.upper(), width=27, break_long_words=False))
-        if message:
-            lowered = message.lower()
-            if "czysto!" in lowered or "w grze" in lowered:
-                self.hud_feedback_panel.setColor(*TEAL)
-                self.message_label.setFg(CREAM)
-            elif any(token in lowered for token in ("słabo", "za późno", "poza kortem", "nie trafiła", "za wcześnie")):
-                self.hud_feedback_panel.setColor(*CORAL)
-                self.message_label.setFg(CREAM)
-            else:
-                self.hud_feedback_panel.setColor(*YELLOW)
-                self.message_label.setFg(INK)
-            self.hud_feedback_panel.show()
-            self.message_label.show()
-        else:
+            self.score_label.setText(f"SAMOUCZEK  ·  {self.tutorial_step + 1} / {len(self.TUTORIAL_STEPS)}")
+            self.score_sub_label.setText(title)
+            self.tutorial_card.show()
             self.hud_feedback_panel.hide()
             self.message_label.hide()
+            self.tutorial_title.setText(f"{self.tutorial_step + 1}. {title}")
+            self.tutorial_text.setText(textwrap.fill(instruction, width=36, break_long_words=False))
+            progress = max(0.0, min(1.0, self.tutorial_progress))
+            left_x = 168 - 132
+            width = 264 * progress
+            if progress <= 0.01:
+                self.tutorial_bar.hide()
+            else:
+                self.tutorial_bar.show()
+                self.tutorial_bar.setSx(progress)
+                bx, bz = self._pixel_pos(left_x + width / 2, 578)
+                self.tutorial_bar.setX(bx)
+            self.tutorial_status.setText(textwrap.fill(self.tutorial_status_text, width=38, break_long_words=False))
+            feedback = self.tutorial_feedback if time.monotonic() < self.tutorial_feedback_until else ""
+            self.tutorial_feedback_label.setText(textwrap.fill(feedback.upper(), width=34, break_long_words=False))
+        else:
+            self.tutorial_card.hide()
+            if self.tutorial_complete and self.match.phase == "training_wait" and not self.match.message:
+                self.match.message = "Samouczek ukończony. Odbijaj piłki podawane przez maszynę."
+            main_line, sub_line = score_lines(self.match, local)
+            self.score_label.setText(main_line)
+            self.score_sub_label.setText(sub_line)
+            message = self.match.message if not self.results_visible else ""
+            wrapped = textwrap.fill(message.upper(), width=28, break_long_words=False)
+            self.message_label.setText(wrapped)
+            line_count = len(wrapped.splitlines()) or 1
+            mx, mz = self._pixel_pos(162, 657 - (line_count - 1) * 9.5)
+            self.message_label.setPos(mx, mz)
+            if message:
+                lowered = message.lower()
+                if "czysto!" in lowered or "w grze" in lowered or "dobre odbicie" in lowered or "dobry serwis" in lowered:
+                    self.hud_feedback_panel.setColor(*TEAL)
+                    self.message_label.setFg(CREAM)
+                elif any(token in lowered for token in ("słabo", "za późno", "aut", "nie trafiła", "za wcześnie",
+                                                        "pudło", "za daleko", "siatka", "błąd", "za lekki", "za słaby")):
+                    self.hud_feedback_panel.setColor(*CORAL)
+                    self.message_label.setFg(INK)
+                else:
+                    self.hud_feedback_panel.setColor(*YELLOW)
+                    self.message_label.setFg(INK)
+                self.hud_feedback_panel.show()
+                self.message_label.show()
+            else:
+                self.hud_feedback_panel.hide()
+                self.message_label.hide()
+        status = camera_status_text(self.camera_enabled, self.camera_hub, local)
+        self.status_label.setText(status.upper())
+        tracking = any(self._tracking_sample(p) is not None for p in range(2 if local else 1))
+        self.status_dot.setColor(*((0.43, 0.87, 0.36, 1) if tracking else CORAL))
+
+    def _tutorial_say(self, text: str, seconds: float = 2.2):
+        self.tutorial_feedback = text
+        self.tutorial_feedback_until = time.monotonic() + seconds
+
+    def _toggle_rotate_camera(self):
+        self.settings["rotate_camera_180"] = not self.settings["rotate_camera_180"]
+        self._save()
+        if self.camera_enabled:
+            self._restart_cameras()
+        self._sync_menu()
+
+    def _tracking_sample(self, player: int = 0):
+        sample = self.latest_samples.get(player)
+        if not self.camera_enabled or sample is None or time.monotonic() - sample.timestamp > 0.6:
+            return None
+        return sample
+
+    def _prepared_kind(self, player: int) -> str:
+        sample = self._tracking_sample(player)
+        if sample is None or sample.phase not in ("przygotowanie", "uzbrojony"):
+            return ""
+        return sample.prepared
+
+    def _upload_preview(self, index: int, snapshot) -> bool:
+        """Wysyła klatkę do tekstury. Panda3D oczekuje BGR i wierszy od dołu."""
+        if snapshot is None or snapshot.image is None:
+            return False
+        texture = self.preview_textures[index]
+        key = (snapshot.camera_id, snapshot.frame_id)
+        if self.preview_frame_ids[index] == key:
+            return True
+        import cv2
+
+        frame = snapshot.image
+        height, width = frame.shape[:2]
+        if texture.getXSize() != width or texture.getYSize() != height:
+            texture.setup2dTexture(width, height, Texture.T_unsigned_byte, Texture.F_rgb8)
+        texture.setRamImage(cv2.flip(frame, 0).tobytes())
+        self.preview_frame_ids[index] = key
+        return True
+
+    @staticmethod
+    def _set_preview_texture(image, texture, layer: int) -> None:
+        """Podpina teksturę podglądu raz; setImage odtwarza węzeł i gubi warstwę."""
+        if image.getTexture() != texture:
+            image.setImage(texture)
+        image.setBin("fixed", layer)
+
+    def _camera_title(self, index: int) -> str:
+        layout = self.camera_hub.layout
+        camera_id = self.settings["camera_1"] if index == 0 or layout == "shared" else self.settings["camera_2"]
+        name = self.camera_hub.camera_names.get(camera_id) or f"KAMERA {camera_id}"
+        if layout == "shared":
+            return f"WSPÓLNA · {name}".upper()
+        return f"GRACZ {index + 1} · {name}".upper()
 
     def userExit(self):
         self.camera_hub.stop()

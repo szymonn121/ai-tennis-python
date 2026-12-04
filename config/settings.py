@@ -18,10 +18,16 @@ DEFAULTS: dict[str, Any] = {
     "dominant_hand": ["prawa", "prawa"],
     "calibration": [{}, {}],
     "mirror_preview": True,
-    "rotate_camera_180": True,
+    "rotate_camera_180": False,
     "movement_control": "lean",
     "serve_power": "balanced",
+    "settings_version": 2,
 }
+
+# Wersja 1 domyślnie obracała obraz o 180°, żeby skompensować odwrócony
+# podgląd tekstury. Podgląd jest już poprawny, więc stary obrót oznaczałby
+# analizę sylwetki do góry nogami.
+SETTINGS_VERSION = 2
 
 
 def settings_path() -> Path:
@@ -52,9 +58,16 @@ def _clean(value: Any) -> dict[str, Any]:
     if not isinstance(calibrations, list):
         calibrations = [{}, {}]
     result["calibration"] = [_clean_calibration(calibrations[i]) if i < len(calibrations) else {} for i in range(2)]
-    result["shared_camera"] = result.get("shared_camera") if isinstance(result.get("shared_camera"), bool) else True
+    result["shared_camera"] = result.get("shared_camera") if isinstance(result.get("shared_camera"), bool) else False
     result["mirror_preview"] = result.get("mirror_preview") if isinstance(result.get("mirror_preview"), bool) else True
-    result["rotate_camera_180"] = result.get("rotate_camera_180") if isinstance(result.get("rotate_camera_180"), bool) else True
+    result["rotate_camera_180"] = result.get("rotate_camera_180") if isinstance(result.get("rotate_camera_180"), bool) else False
+    try:
+        version = int(value.get("settings_version", 1)) if isinstance(value, dict) and value else SETTINGS_VERSION
+    except (TypeError, ValueError, OverflowError):
+        version = 1
+    if version < 2:
+        result["rotate_camera_180"] = False
+    result["settings_version"] = SETTINGS_VERSION
     if result.get("movement_control") not in {"lean", "position"}:
         result["movement_control"] = "lean"
     if result.get("serve_power") not in {"control", "balanced", "power"}:
